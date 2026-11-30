@@ -3,7 +3,7 @@
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
 import { db } from '@/db/client';
-import { createDelivery, deliverRemaining } from '@/domain/orders/deliveries';
+import { createDelivery, deliverRemaining, reverseDelivery } from '@/domain/orders/deliveries';
 import {
   cancelOrder,
   confirmOrder,
@@ -336,6 +336,23 @@ export async function cancelOrderAction(id: string): Promise<ActionResult> {
     await cancelOrder(db, await currentScope(), id);
     refresh(id);
     return { ok: true, id };
+  } catch (error) {
+    return toResult(error);
+  }
+}
+
+/**
+ * Yanlislikla girilen teslimati geri alir (ornegin kismen teslim edilmis
+ * sipariste sevkiyattaki "Teslim edildi"ye basilmis). Mal stoga doner,
+ * siparis durumu yeniden hesaplanir.
+ */
+export async function reverseDeliveryAction(deliveryId: string): Promise<ActionResult> {
+  const parsed = z.uuid().safeParse(deliveryId);
+  if (!parsed.success) return { ok: false, error: 'Teslimat bulunamadı.' };
+  try {
+    const { orderId } = await reverseDelivery(db, await currentScope(), parsed.data);
+    refresh(orderId);
+    return { ok: true, id: orderId };
   } catch (error) {
     return toResult(error);
   }

@@ -16,6 +16,7 @@ import { DeliveryPlan } from './delivery-plan';
 import { OrderActions } from './order-actions';
 import { OrderNotes } from './order-notes';
 import { PaymentPanel } from './payment-panel';
+import { ReverseDeliveryButton } from './reverse-delivery-button';
 
 const dateFormatter = new Intl.DateTimeFormat('tr-TR', {
   dateStyle: 'short',
@@ -281,8 +282,15 @@ export default async function SiparisDetayPage({ params }: { params: Promise<{ i
                   <li key={delivery.id} className="border-b border-neutral-100 p-3 last:border-0">
                     <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
                       <span className="font-medium">{delivery.deliveryNo}</span>
-                      <span className="text-xs text-neutral-500">
+                      <span className="flex items-baseline gap-3 text-xs text-neutral-500">
                         {dateTimeFormatter.format(delivery.deliveredAt)}
+                        {/* Iptalde teslim edilen mal zaten stoga dondu; geri alma iki kez dondururdu. */}
+                        {order.status !== 'cancelled' ? (
+                          <ReverseDeliveryButton
+                            deliveryId={delivery.id}
+                            deliveryNo={delivery.deliveryNo}
+                          />
+                        ) : null}
                       </span>
                     </div>
                     {delivery.deliveredBy || delivery.receiverName ? (

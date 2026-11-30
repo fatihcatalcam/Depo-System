@@ -1,7 +1,12 @@
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { stockMovements } from '@/db/schema';
-import { createDelivery, listDeliveriesForOrder } from '@/domain/orders/deliveries';
+import {
+  createDelivery,
+  deliverRemaining,
+  listDeliveriesForOrder,
+  reverseDelivery,
+} from '@/domain/orders/deliveries';
 import { cancelOrder, confirmOrder, createOrder, getOrder } from '@/domain/orders/orders';
 import { getAvailability } from '@/domain/stock/availability';
 import { onHandOf } from '../../helpers/factories';
@@ -301,5 +306,96 @@ describe('listDeliveriesForOrder', () => {
     expect(list[0].receiverName).toBe('Fatih Catalcam');
     expect(list[0].lines).toHaveLength(2);
     expect(list[0].deliveryNo).toMatch(/^TS-S1-\d{4}-\d{5}$/);
+  });
+});
+
+describe('reverseDelivery', () => {
+  it('yanlislikla "teslim edildi" yapilan kismi siparis geri kismen teslime doner', async () => {
+    const { order, set, component } = await confirmedOrder({ quantity: 1 });
+    const [yatak, baza, baslik] = [component(set.yatak.id), component(set.baza.id), component(set.baslik.id)];
+    const before = { baza: await onHand(set.baza.id), baslik: await onHand(set.baslik.id) };
+
+    // Yatak gitti; sonra sevkiyatta yanlislikla kalanlar da "teslim edildi".
+    await createDelivery(ctx.db, ctx.scope, {
+      orderId: order.id,
+      lines: [{ orderLineComponentId: yatak.id, quantity: 1 }],
+    });
+    const mistake = await deliverRemaining(ctx.db, ctx.scope, order.id);
+    expect((await getOrder(ctx.db, ctx.scope, order.id)).status).toBe('delivered');
+
+    const result = await reverseDelivery(ctx.db, ctx.scope, mistake.id);
+    expect(result.status).toBe('partially_delivered');
+
+    const detail = await getOrder(ctx.db, ctx.scope, order.id);
+    expect(detail.status).toBe('partially_delivered');
+    const delivered = (id: string) => detail.lines[0].components.find((c) => c.id === id)!.deliveredQuantity;
+    expect([delivered(yatak.id), delivered(baza.id), delivered(baslik.id)]).toEqual([1, 0, 0]);
+
+    // Baza ve baslik stoga geri girdi; yatak gitmis olarak kaldi.
+    expect(await onHand(set.baza.id)).toBe(before.baza);
+    expect(await onHand(set.baslik.id)).toBe(before.baslik);
+
+    // Yanlis teslimat listeden cikti, ilki duruyor.
+    const listed = await listDeliveriesForOrder(ctx.db, ctx.scope, order.id);
+    expect(listed.map((d) => d.id)).not.toContain(mistake.id);
+    expect(listed).toHaveLength(1);
+  });
+
+  it('tek teslimat geri alininca siparis onayliya doner, parcalar yeniden rezerve olur', async () => {
+    const { order, set } = await confirmedOrder({ quantity: 2 });
+    const before = await onHand(set.yatak.id);
+    const delivery = await deliverRemaining(ctx.db, ctx.scope, order.id);
+
+    await reverseDelivery(ctx.db, ctx.scope, delivery.id);
+
+    expect((await getOrder(ctx.db, ctx.scope, order.id)).status).toBe('confirmed');
+    expect(await onHand(set.yatak.id)).toBe(before);
+    const availability = await getAvailability(ctx.db, ctx.warehouseId, set.yatak.id);
+    expect(availability.reserved).toBe(2);
+  });
+
+  it('stok defterinde iz kalir: teslimat cikisi ve notlu iade girisi', async () => {
+    const { order, set } = await confirmedOrder({ quantity: 1 });
+    const delivery = await deliverRemaining(ctx.db, ctx.scope, order.id);
+
+    await reverseDelivery(ctx.db, ctx.scope, delivery.id);
+
+    const moves = await ctx.db
+      .select()
+      .from(stockMovements)
+      .where(eq(stockMovements.stockItemId, set.yatak.id));
+    const types = moves.map((m) => `${m.movementType}:${m.quantityChange}`);
+    expect(types).toContain('delivery:-1');
+    expect(types).toContain('return:1');
+    const reversal = moves.find((m) => m.movementType === 'return')!;
+    expect(reversal.notes).toBe(`${delivery.deliveryNo} teslimatı geri alındı`);
+    expect(reversal.referenceType).toBe('delivery_reversal');
+  });
+
+  it('iptal edilmis siparisin teslimati geri alinamaz', async () => {
+    const { order, set } = await confirmedOrder({ quantity: 1 });
+    const delivery = await deliverRemaining(ctx.db, ctx.scope, order.id);
+    await cancelOrder(ctx.db, ctx.scope, order.id);
+    const stock = await onHand(set.yatak.id);
+
+    await expect(reverseDelivery(ctx.db, ctx.scope, delivery.id)).rejects.toThrow('İptal edilmiş');
+    // Mal iki kez stoga girmedi.
+    expect(await onHand(set.yatak.id)).toBe(stock);
+  });
+
+  it('ayni teslimat iki kez geri alinamaz', async () => {
+    const { order } = await confirmedOrder({ quantity: 1 });
+    const delivery = await deliverRemaining(ctx.db, ctx.scope, order.id);
+
+    await reverseDelivery(ctx.db, ctx.scope, delivery.id);
+    await expect(reverseDelivery(ctx.db, ctx.scope, delivery.id)).rejects.toThrow('bulunamadı');
+  });
+
+  it('baska subenin teslimati geri alinamaz', async () => {
+    const { order } = await confirmedOrder({ quantity: 1 });
+    const delivery = await deliverRemaining(ctx.db, ctx.scope, order.id);
+
+    await expect(reverseDelivery(ctx.db, ctx.scopes.s2, delivery.id)).rejects.toThrow('bulunamadı');
+    expect((await getOrder(ctx.db, ctx.scope, order.id)).status).toBe('delivered');
   });
 });

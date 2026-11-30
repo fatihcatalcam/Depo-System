@@ -9,7 +9,7 @@ import {
   stockItems,
 } from '@/db/schema';
 import type { DbOrTx, Tx } from '@/db/types';
-import { recalcOrderStatus } from '@/domain/orders/orders';
+import { recalcOrderStatus, type OrderStatus } from '@/domain/orders/orders';
 import { scopeFilter, type Scope } from '@/domain/scope';
 import { applyMovements } from '@/domain/stock/movements';
 import { warehouseOf } from '@/domain/stock/warehouse';
@@ -244,6 +244,87 @@ export async function deliverRemaining(
         quantity: Number(row.remaining),
       })),
     });
+  });
+}
+
+/**
+ * Yanlislikla girilen teslimati geri alir: o teslimattaki parcalarin teslim
+ * adedi duser, mal stoga geri girer, siparis durumu yeniden hesaplanir
+ * ("teslim edildi"den "kismen teslim"e ya da "onayli"ya doner).
+ *
+ * Klasik vaka: kismen teslim edilmis sipariste sevkiyattaki "Teslim edildi"
+ * dugmesine basilmis, kalan parcalar da gitmis sayilmis.
+ *
+ * Teslimat kaydi silinir: raporlarda ve sevkiyatta gerceklesmemis bir teslimat
+ * olarak sayilmasin. Iz stok defterinde kalir; once teslimat cikisi, sonra bu
+ * iade girisi, notunda teslimat numarasiyla.
+ *
+ * Iptal edilmis sipariste yapilamaz: iptal teslim edilen mali zaten stoga
+ * iade ediyor, ikinci kez girerdi.
+ */
+export async function reverseDelivery(
+  db: DbOrTx,
+  scope: Scope,
+  deliveryId: string,
+): Promise<{ orderId: string; status: OrderStatus }> {
+  return runInTransaction(db, async (tx) => {
+    const [row] = await tx
+      .select({ delivery: deliveries, order: orders })
+      .from(deliveries)
+      .innerJoin(orders, eq(orders.id, deliveries.orderId))
+      .where(and(eq(deliveries.id, deliveryId), scopeFilter(scope, orders.branchId)));
+    if (!row) throw new NotFoundError('Teslimat');
+    const { delivery, order } = row;
+
+    if (order.status === 'cancelled') {
+      throw new DomainError(
+        'İptal edilmiş siparişin teslimatı geri alınamaz; iptal teslim edilen malı zaten stoğa iade etti.',
+        'INVALID_STATUS',
+      );
+    }
+
+    const lines = await tx
+      .select({ quantity: deliveryLines.quantity, component: orderLineComponents })
+      .from(deliveryLines)
+      .innerJoin(
+        orderLineComponents,
+        eq(orderLineComponents.id, deliveryLines.orderLineComponentId),
+      )
+      .where(eq(deliveryLines.deliveryId, deliveryId));
+
+    for (const line of lines) {
+      const deliveredQuantity = line.component.deliveredQuantity - line.quantity;
+      if (deliveredQuantity < 0) {
+        throw new DomainError('Teslimat kayıtları tutarsız, geri alınamadı.', 'INCONSISTENT_DELIVERY');
+      }
+      await tx
+        .update(orderLineComponents)
+        .set({ deliveredQuantity })
+        .where(eq(orderLineComponents.id, line.component.id));
+    }
+
+    // Serbest satirin stok karti yok; stoga girecek bir sey de yok.
+    const stockMoves = lines.flatMap((line) =>
+      line.component.stockItemId === null
+        ? []
+        : [
+            {
+              stockItemId: line.component.stockItemId,
+              quantityChange: line.quantity,
+              movementType: 'return' as const,
+              referenceType: 'delivery_reversal',
+              referenceId: delivery.id,
+              notes: `${delivery.deliveryNo} teslimatı geri alındı`,
+            },
+          ],
+    );
+    await applyMovements(tx, await warehouseOf(tx, order.branchId), stockMoves);
+
+    // Satirlari cascade ile gider.
+    await tx.delete(deliveries).where(eq(deliveries.id, delivery.id));
+
+    const status = await recalcOrderStatus(tx, order.id);
+    return { orderId: order.id, status };
   });
 }
 
